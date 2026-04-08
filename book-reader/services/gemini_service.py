@@ -189,13 +189,25 @@ class GeminiService:
             except Exception as e:
                 last_error = e
                 error_msg = str(e).lower()
-                
-                # Check if it's a rate limit or transient error
+
+                is_quota_exhausted = (
+                    ("quota" in error_msg or "resource_exhausted" in error_msg)
+                    and ("per day" in error_msg or "daily" in error_msg or "requests per day" in error_msg or "free_tier" in error_msg)
+                )
+
+                if is_quota_exhausted:
+                    raise RuntimeError(
+                        f"Daily quota exhausted for {operation_name}. "
+                        "No further retries possible until quota resets (next day). "
+                        f"Original error: {last_error}"
+                    )
+
+                # Check if it's a transient rate limit error (RPM/TPM, not daily quota)
                 is_retryable = any(x in error_msg for x in [
-                    "rate limit", "quota", "429", "503", "500",
+                    "rate limit", "429", "503", "500",
                     "temporarily unavailable", "overloaded", "timeout"
                 ])
-                
+
                 if not is_retryable or attempt == self.config.max_retries:
                     break
                 
@@ -398,34 +410,55 @@ ANALYSIS:"""
             
         return result
     
+    def estimate_chunk_count(self, text: str, max_chunk_chars: int = 30000) -> int:
+        """Estimate number of API requests needed to process the given text."""
+        from utils.chunker import chunk_text, clean_text_for_tts
+        cleaned = clean_text_for_tts(text)
+        return len(list(chunk_text(cleaned, max_chunk_chars)))
+
     def generate_speech_chunked(
         self,
         text: str,
         voice: str = DEFAULT_VOICE,
-        max_chunk_chars: int = 5000,
-        progress_callback: Optional[callable] = None
+        max_chunk_chars: int = 30000,
+        progress_callback: Optional[callable] = None,
+        daily_quota: int = 10,
+        requests_used_today: int = 0
     ) -> Generator[bytes, None, None]:
         """
         Generate speech for long text in chunks.
-        
+
         Args:
             text: The text to convert to speech
             voice: Voice name
-            max_chunk_chars: Maximum characters per chunk (default 5000 for Gemini compatibility)
+            max_chunk_chars: Maximum characters per chunk
             progress_callback: Optional callback(current, total) for progress
-        
+            daily_quota: Daily request quota for this model (default 10 for free tier)
+            requests_used_today: Requests already consumed today (for budget check)
+
         Yields:
             Audio data chunks as bytes
+
+        Raises:
+            RuntimeError: If estimated requests would exceed the daily quota
         """
         from utils.chunker import chunk_text
-        
+
         chunks = list(chunk_text(text, max_chunk_chars))
         total = len(chunks)
-        
+
+        remaining_quota = daily_quota - requests_used_today
+        if total > remaining_quota:
+            raise RuntimeError(
+                f"Request budget exceeded: this chapter requires ~{total} API requests "
+                f"but only {remaining_quota} remain today (daily quota: {daily_quota}). "
+                "Try processing fewer chapters or use --force on a single chapter to proceed anyway."
+            )
+
         for i, chunk in enumerate(chunks):
             if progress_callback:
                 progress_callback(i + 1, total)
-            
+
             audio_data = self.generate_speech(chunk, voice)
             yield audio_data
     

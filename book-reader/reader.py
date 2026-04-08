@@ -521,28 +521,57 @@ def audio(book_id: str, chapter: int, chapters: str, all_chapters: bool, voice: 
         console.print("[yellow]Specify --chapter, --chapters, or --all[/yellow]")
         return
     
+    DAILY_TTS_QUOTA = 10
+
+    # Look up how many TTS requests have been made today
+    api_usage = store.get_daily_api_usage()
+    tts_used_today = next(
+        (u["request_count"] for u in api_usage if gemini.config.tts_model in u["model_name"]),
+        0
+    )
+    remaining_quota = DAILY_TTS_QUOTA - tts_used_today
+
     console.print(f"\n[cyan]Generating audio for {len(chapter_nums)} chapter(s)[/cyan]")
     console.print(f"Voice: {voice}")
-    
+    console.print(f"[dim]Daily TTS quota: {tts_used_today}/{DAILY_TTS_QUOTA} requests used today ({remaining_quota} remaining)[/dim]")
+
+    if remaining_quota <= 0:
+        console.print("[bold red]Daily TTS quota already exhausted.[/bold red]")
+        console.print("    [yellow]The free tier allows 10 TTS requests per day. Quota resets tomorrow.[/yellow]")
+        return
+
     # Inform user about Pro model trade-offs
     if "pro" in gemini.config.tts_model.lower():
         console.print("[bold yellow]High-Quality Mode (Pro Model) Active[/bold yellow]")
         console.print("[dim]Each audio chunk will take ~30s to process due to Free Tier limits.[/dim]")
-    
+
+    requests_used_this_run = 0
+
     for ch_num in chapter_nums:
         # Check if audio exists
         if store.audio_exists(book_id, ch_num) and not force:
             console.print(f"  Chapter {ch_num}: [yellow]Audio exists (use --force to regenerate)[/yellow]")
             continue
-        
+
         # Get chapter content
         content = store.get_chapter_content(book_id, ch_num)
         if not content:
             console.print(f"  Chapter {ch_num}: [red]Not found[/red]")
             continue
-        
+
+        # Pre-flight budget check
+        estimated = gemini.estimate_chunk_count(content)
+        current_remaining = remaining_quota - requests_used_this_run
+        if estimated > current_remaining:
+            console.print(
+                f"  Chapter {ch_num}: [bold red]Skipped[/bold red] - needs ~{estimated} requests "
+                f"but only {current_remaining} remain today."
+            )
+            console.print("    [yellow]Process fewer chapters per day or enable billing for higher limits.[/yellow]")
+            return
+
         audio_path = store.get_audio_path(book_id, ch_num)
-        
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -551,45 +580,49 @@ def audio(book_id: str, chapter: int, chapters: str, all_chapters: bool, voice: 
             console=console
         ) as progress:
             task = progress.add_task(f"Chapter {ch_num}", total=100)
-            
+
             def update_progress(current, total):
                 progress.update(task, completed=int(current / total * 100))
-            
+
             try:
-                # Generate audio in chunks and concatenate
                 audio_chunks = gemini.generate_speech_chunked(
                     content,
                     voice=voice,
-                    progress_callback=update_progress
+                    progress_callback=update_progress,
+                    daily_quota=DAILY_TTS_QUOTA,
+                    requests_used_today=tts_used_today + requests_used_this_run
                 )
-                
+
                 concatenate_audio_chunks(audio_chunks, audio_path)
-                
-                # Update database
+
+                requests_used_this_run += estimated
                 store.update_chapter_audio(book_id, ch_num, str(audio_path))
-                
+
                 duration = get_audio_duration(audio_path)
                 console.print(f"  Chapter {ch_num}: [green]Done[/green] ({format_duration(duration)})")
-            
+
             except AudioError as e:
                 console.print(f"  Chapter {ch_num}: [red]Audio Error - {e}[/red]")
-                console.print("    [dim]Tip: Try reducing chunk size or check your connection.[/dim]")
-            
+                console.print("    [dim]Tip: Try a shorter chapter or check your connection.[/dim]")
+
             except RuntimeError as e:
                 error_msg = str(e).lower()
-                if "rate limit" in error_msg or "quota" in error_msg or "429" in error_msg:
-                    if "daily" in error_msg or "per day" in error_msg:
-                        console.print(f"  Chapter {ch_num}: [bold red]Daily quota reached[/bold red]")
-                        console.print("    [yellow]The Google Gemini Free Tier limits TTS to a certain amount per day.[/yellow]")
-                        console.print("    [dim]Consider switching to a Pay-as-you-go plan for higher limits.[/dim]")
-                        return # Stop processing further chapters if daily limit hit
-                    else:
-                        console.print(f"  Chapter {ch_num}: [bold yellow]Rate limited (RPM/TPM)[/bold yellow]")
-                        console.print("    [dim]Automatically throttling to respect Free Tier limits (15 RPM)...[/dim]")
-                        # The service will already handle the sleep, so this is just informative
+                is_daily_quota = (
+                    "daily quota exhausted" in error_msg
+                    or ("quota" in error_msg and ("per day" in error_msg or "daily" in error_msg or "free_tier" in error_msg))
+                )
+                if is_daily_quota:
+                    console.print(f"  Chapter {ch_num}: [bold red]Daily quota exhausted[/bold red]")
+                    console.print("    [yellow]The free tier allows 10 TTS requests per day. Quota resets tomorrow.[/yellow]")
+                    console.print("    [dim]Enable billing in Google AI Studio for higher limits.[/dim]")
+                    return
+                elif "request budget exceeded" in error_msg:
+                    console.print(f"  Chapter {ch_num}: [bold red]Skipped - insufficient quota[/bold red]")
+                    console.print(f"    [yellow]{e}[/yellow]")
+                    return
                 else:
                     console.print(f"  Chapter {ch_num}: [red]Error - {e}[/red]")
-            
+
             except Exception as e:
                 console.print(f"  Chapter {ch_num}: [red]Unexpected error - {e}[/red]")
 
