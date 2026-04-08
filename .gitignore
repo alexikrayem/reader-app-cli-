@@ -1,0 +1,19 @@
+# Environments
+.venv/
+venv/
+ENV/
+env/
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project specific
+scripts/book-reader/data/
+scripts/book-reader/storage/
